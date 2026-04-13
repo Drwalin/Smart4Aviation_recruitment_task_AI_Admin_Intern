@@ -18,42 +18,73 @@ current_time=$(date +%s)
 destroy_cutoff_seconds=$((${current_time} - ${time_offset_cutoff} + 3600*24*11*0))
 destroy_cutoff_date=$(date -u -d @${destroy_cutoff_seconds} +'%Y-%m-%d')
 
+print_actions="0"
+do_not_touch_open_logs="0"
+remove_raw_logs="1"
+
+Echo () {
+	if [ "$print_actions" = "1" ]; then
+		echo "$@"
+	fi
+}
+
+IsFileAccessible () {
+	if [ "$do_not_touch_open_logs" = "0" ]; then
+		echo "1"
+	else
+		echo $(lsof -t "${1}" && "0" || "1")
+	fi
+}
+
+Remove () {
+	if [ "$(IsFileAccessible "${1}")" = "1" ]; then
+		Echo "rm \"$1\""
+		rm "$1"
+	fi
+}
+
+Move () {
+	Echo "mv \"$1\" \"$2\""
+	rm "$1" "$2"
+}
+
 process_directory () {
 	process_single_file () {
 		src_file=$1
 		file_path=$(dirname "$src_file")
 		file_name=$(basename "$src_file")
-
+		
+		if [ "$(IsFileAccessible "$src_file")" = "0" ]; then
+			return
+		fi
+		
 		if [[ $src_file != *.gz ]] ; then
 			# Process raw log file:
 			#   - remove if it's too old
 			#   - compress if it's not too old
-			epoch_creation=$(stat -c %W ${src_file})
-			if [ "${epoch_creation}" = "0" ] ; then
-				# Use timestamp of status change when creation date is not available
-				epoch_creation=$(stat -c %Z ${src_file})
-			fi
+			epoch_creation=$(stat -c %Y ${src_file})
 			date_string=$(date -u -d @${epoch_creation} +'%Y-%m-%d')
 
+			raw_renamed_name=""
 			# Compare creation date
 			if ! [[ "$date_string" < "$destroy_cutoff_date" ]] ; then
 				# Compress raw log file if it's not too old
-				gz_file_name=$(echo "$file_name" | sed "s/^\(.*\).log\(.*\)/\1.${date_string}.log\2.gz/")
-				# 			echo "${file_name}" "->" "${gz_file_name}"
-				echo "tar -czf \"${file_path}/${gz_file_name}\" \"${src_file}\""
+				raw_renamed_name=$(echo "$file_name" | sed "s/^\(.*\).log\(.*\)/\1.${date_string}.log\2/")
+				gz_file_name=$(echo "${raw_renamed_name}.gz")
+				Echo "tar -czf \"${file_path}/${gz_file_name}\" \"${src_file}\""
 				tar -czf "${file_path}/${gz_file_name}" "${src_file}"
-			else
-				echo "rm \"$src_file\""
 			fi
 			# Remove old raw log file.
-			rm "$src_file"
+			if [ "$remove_raw_logs" = "1" ]; then
+				Remove "$src_file"
+			else
+				Move "$src_file" "$raw_renamed_name"
+			fi
 		else
 			creation_date=$(echo "$file_name" \
 				| sed "s/^.*\.\([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\)\.log.*$/\1/")
-			echo "Compare: " "\"$creation_date\"" "<" "\"$destroy_cutoff_date\""
 			if [[ "$creation_date" < "$destroy_cutoff_date" ]] ; then
-				echo "rm \"$src_file\""
-				rm "$src_file"
+				Remove "$src_file"
 			fi
 		fi
 	}
@@ -65,7 +96,6 @@ process_directory () {
 		file="$directory"
 		if [ -f "$file" ]; then
 			if [[ "$file" =~ .*\.log.* ]]; then
-				echo "process as file '$file'"
 				process_single_file "$file"
 			else
 				echo "'$file' is not a directory, neither a file. Skipping."
@@ -75,7 +105,6 @@ process_directory () {
 		fi
 		return
 	fi
-	echo "process as directory '$directory'"
 
 	# Find files that need checking
 	# files=$(find $directory -type f | grep .log.)
@@ -101,7 +130,15 @@ if (( $# == 0 )) ; then
 else
 	for var in "$@"
 	do
-		process_directory "$var"
+		if [ "$var" = "--verbose" ]; then
+			print_actions="1"
+		elif [ "$var" = "--do-not-touch-open-logs" ]; then
+			do_not_touch_open_logs="1"
+		elif [ "$var" = "--do-not-remove-logs" ]; then
+			remove_raw_logs="0"
+		else
+			process_directory "$var"
+		fi
 	done
 	exit
 fi
